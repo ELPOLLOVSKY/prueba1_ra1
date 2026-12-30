@@ -36,7 +36,7 @@ from typing import Optional
 
 import yt_dlp
 from PyQt6.QtCore import QMimeData, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtGui import QBrush, QColor, QDesktopServices
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -89,7 +89,7 @@ SEARCH_POOL_SIZE_ARTIST = 30
 # Duración máxima de una canción cuando está activo "Sin mix ni largos".
 MAX_SONG_SECONDS = 10 * 60
 # Clientes de YouTube que se prueban si la descarga responde 403 (None = cliente por defecto).
-YOUTUBE_CLIENT_ATTEMPTS = [None, ["android"], ["ios"]]
+YOUTUBE_CLIENT_ATTEMPTS = [None, ["android"], ["ios"], ["mweb"]]
 SORT_PARAMS = {"date": "CAI%3D", "views": "CAM%3D"}
 MAX_SHOWN_RESULTS = 8
 
@@ -357,6 +357,12 @@ def apply_audio_filter(results: list[dict]) -> list[dict]:
     return preferred + neutral + penalized
 
 
+def is_ffmpeg_missing(exc: Exception) -> bool:
+    """Indica si falta FFmpeg: cambiar de cliente no lo soluciona."""
+    lowered = str(exc).lower()
+    return ("ffmpeg" in lowered or "ffprobe" in lowered) and "not found" in lowered
+
+
 def is_http_403(exc: Exception) -> bool:
     """Indica si el error corresponde a un 403 (acceso denegado) de YouTube."""
     text = str(exc)
@@ -539,9 +545,9 @@ class DownloadWorker(QThread):
             except Exception as exc:
                 self._remove_intermediate_files()
                 last_error = exc
-                if self._cancel_requested or not is_http_403(exc):
+                if self._cancel_requested or is_ffmpeg_missing(exc):
                     break
-                # Solo un 403 justifica probar el siguiente cliente de YouTube.
+                # Cualquier otro fallo prueba el siguiente cliente de YouTube de respaldo.
 
         if self._cancel_requested:
             self.failed.emit(self.item_id, "Cancelada")
@@ -1028,6 +1034,17 @@ class MainWindow(QMainWindow):
         cell = self.queue_status_cells.get(item_id)
         if cell is not None:
             cell.setText(text)
+            self._paint_status(cell, text)
+
+    @staticmethod
+    def _paint_status(cell: QTableWidgetItem, text: str) -> None:
+        """Verde si la pista quedó lista, rojo si falló o se canceló; sin color en otros casos."""
+        if text == "Lista":
+            cell.setForeground(QBrush(QColor("#2ea043")))
+        elif text.startswith("Error") or text == "Cancelada":
+            cell.setForeground(QBrush(QColor("#f85149")))
+        else:
+            cell.setData(Qt.ItemDataRole.ForegroundRole, None)
 
     def _on_download_status(self, item_id: str, text: str) -> None:
         self._set_queue_status(item_id, text)
