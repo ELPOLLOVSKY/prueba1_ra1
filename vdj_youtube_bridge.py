@@ -80,6 +80,10 @@ SEARCH_POOL_SIZE = 15
 # En búsqueda por artista se piden más resultados para encontrar sus canciones.
 SEARCH_POOL_SIZE_ARTIST = 30
 # Filtros de orden de YouTube (códigos sp de la página de resultados).
+# Duración máxima de una canción cuando está activo "Sin mix ni largos".
+MAX_SONG_SECONDS = 10 * 60
+# Clientes de YouTube que se prueban si la descarga responde 403 (None = cliente por defecto).
+YOUTUBE_CLIENT_ATTEMPTS = [None, ["android"], ["ios"]]
 SORT_PARAMS = {"date": "CAI%3D", "views": "CAM%3D"}
 MAX_SHOWN_RESULTS = 8
 
@@ -149,6 +153,7 @@ def _any_term_regex(terms: tuple[str, ...]) -> re.Pattern[str]:
 
 EXCLUDED_RE = _any_term_regex(EXCLUDED_TERMS)
 PRIORITY_RE = _any_term_regex(PRIORITY_TERMS)
+MIX_RE = _any_term_regex(("mix", "mixes", "playlist", "lista de reproducción"))
 KARAOKE_RE = _any_term_regex(("karaoke", "instrumental", "sin voz", "backing track"))
 JUNK_BRACKET_RE = re.compile(
     r"[\(\[][^\(\)\[\]]*(?:"
@@ -288,18 +293,29 @@ def build_video_url(info: dict) -> Optional[str]:
 
 
 def entry_to_result(info: dict) -> Optional[dict]:
-    """Convierte un resultado de yt-dlp en el diccionario que usa la interfaz."""
+    """Convierte un resultado de yt-dlp en el diccionario que usa la interfaz.
+
+    'is_mix' marca mixes y listas de reproducción, que YouTube muestra como resultados.
+    """
     url = build_video_url(info)
     if not url:
         return None
     raw_channel = info.get("channel") or info.get("uploader") or info.get("artist") or ""
+    title = info.get("title") or "Sin título"
+    is_mix = (
+        info.get("_type") == "playlist"
+        or str(info.get("id") or "").startswith("RD")
+        or "list=" in url
+        or MIX_RE.search(title) is not None
+    )
     return {
-        "title": info.get("title") or "Sin título",
+        "title": title,
         "channel_raw": raw_channel,
         "channel": clean_channel(raw_channel),
         "duration": info.get("duration"),
         "url": url,
         "priority": False,
+        "is_mix": is_mix,
     }
 
 
@@ -324,6 +340,12 @@ def apply_audio_filter(results: list[dict]) -> list[dict]:
     return preferred + neutral + penalized
 
 
+def is_http_403(exc: Exception) -> bool:
+    """Indica si el error corresponde a un 403 (acceso denegado) de YouTube."""
+    text = str(exc)
+    return "403" in text or "Forbidden" in text
+
+
 def describe_error(exc: Exception) -> str:
     """Convierte una excepción de descarga en un mensaje claro para el estado."""
     text = str(exc)
@@ -335,6 +357,11 @@ def describe_error(exc: Exception) -> str:
         )
     if "ffprobe" in lowered and "not found" in lowered:
         return "ffprobe no encontrado. Copia ffprobe.exe junto a este script o agrégalo al PATH."
+    if is_http_403(exc):
+        return (
+            "HTTP 403 de YouTube: bloqueó la descarga aun con otros clientes. "
+            "Actualiza yt-dlp (py -3.11 -m pip install -U yt-dlp) o instala Deno y reintenta."
+        )
     return text.replace("ERROR: ", "").strip() or exc.__class__.__name__
 
 
@@ -360,6 +387,7 @@ class SearchWorker(QThread):
         self.karaoke = options.get("karaoke", False)
         self.artist_mode = options.get("artist_mode", False)
         self.sort = options.get("sort", "relevance")
+        self.songs_only = options.get("songs_only", True)
 
     def run(self) -> None:
         try:
@@ -404,6 +432,11 @@ class SearchWorker(QThread):
             info = ydl.extract_info(target, download=False)
         raw_entries = [entry for entry in ((info or {}).get("entries") or []) if entry]
         results = [result for result in (entry_to_result(e) for e in raw_entries) if result]
+        if self.songs_only:
+            results = [
+                r for r in results
+                if not r["is_mix"] and not (r["duration"] and r["duration"] > MAX_SONG_SECONDS)
+            ]
         if self.audio_only:
             results = apply_audio_filter(results)
         return self._rank(results)[:MAX_SHOWN_RESULTS]
@@ -473,6 +506,33 @@ class DownloadWorker(QThread):
             return
 
         self._started_at = time.time()
+        last_error: Optional[Exception] = None
+        for attempt, clients in enumerate(YOUTUBE_CLIENT_ATTEMPTS):
+            if attempt > 0:
+                self._emit_status(
+                    f"Reintentando con otro cliente de YouTube ({attempt}/{len(YOUTUBE_CLIENT_ATTEMPTS) - 1})..."
+                )
+            try:
+                with yt_dlp.YoutubeDL(self._build_options(clients)) as ydl:
+                    ydl.download([self.url])
+                if not os.path.isfile(target):
+                    raise RuntimeError("La conversión terminó pero no se encontró el archivo esperado.")
+                self.succeeded.emit(self.item_id, target, "")
+                return
+            except Exception as exc:
+                self._remove_intermediate_files()
+                last_error = exc
+                if self._cancel_requested or not is_http_403(exc):
+                    break
+                # Solo un 403 justifica probar el siguiente cliente de YouTube.
+
+        if self._cancel_requested:
+            self.failed.emit(self.item_id, "Cancelada")
+        else:
+            self.failed.emit(self.item_id, describe_error(last_error) if last_error else "Error desconocido")
+
+    def _build_options(self, clients: Optional[list[str]]) -> dict:
+        """Opciones de yt-dlp para un intento. 'clients' cambia el cliente de YouTube usado."""
         options = {
             "format": "bestaudio/best",
             "outtmpl": os.path.join(self.download_dir, self.base_name + ".%(ext)s"),
@@ -480,24 +540,15 @@ class DownloadWorker(QThread):
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
+            "retries": 3,
             "progress_hooks": [self._on_progress],
             "postprocessor_hooks": [self._on_postprocess],
         }
+        if clients:
+            options["extractor_args"] = {"youtube": {"player_client": clients}}
         if self.ffmpeg_path:
             options["ffmpeg_location"] = self.ffmpeg_path
-
-        try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                ydl.download([self.url])
-            if not os.path.isfile(target):
-                raise RuntimeError("La conversión terminó pero no se encontró el MP3 esperado.")
-            self.succeeded.emit(self.item_id, target, "")
-        except Exception as exc:
-            self._remove_intermediate_files()
-            if self._cancel_requested:
-                self.failed.emit(self.item_id, "Cancelada")
-            else:
-                self.failed.emit(self.item_id, describe_error(exc))
+        return options
 
     def _postprocessor_options(self) -> dict:
         """Opciones de conversión: MP3 a 320 kbps, o WAV sin pérdida."""
@@ -709,10 +760,13 @@ class MainWindow(QMainWindow):
         self.audio_only_check = QCheckBox("Solo audio")
         self.audio_only_check.setChecked(True)
         self.karaoke_check = QCheckBox("Karaoke / sin voz")
+        self.songs_only_check = QCheckBox("Sin mix ni largos")
+        self.songs_only_check.setChecked(True)
         options_row.addWidget(self.mode_combo)
         options_row.addWidget(self.sort_combo)
         options_row.addWidget(self.audio_only_check)
         options_row.addWidget(self.karaoke_check)
+        options_row.addWidget(self.songs_only_check)
         root.addLayout(options_row)
 
         # Resultados (máximo 8).
@@ -825,6 +879,7 @@ class MainWindow(QMainWindow):
         options = {
             "audio_only": self.audio_only_check.isChecked(),
             "karaoke": self.karaoke_check.isChecked(),
+            "songs_only": self.songs_only_check.isChecked(),
             "artist_mode": self.mode_combo.currentIndex() == 1,
             "sort": ["relevance", "date", "views"][self.sort_combo.currentIndex()],
         }
