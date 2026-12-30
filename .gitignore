@@ -41,3 +41,4 @@ error.log
 # ---- Entorno local de dependencias y temporales ----
 pylibs/
 tmp/
+*.wav

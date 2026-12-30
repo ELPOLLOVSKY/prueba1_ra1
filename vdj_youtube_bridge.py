@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -407,8 +408,11 @@ class DownloadWorker(QThread):
         download_dir: str,
         ffmpeg_path: Optional[str],
         parent=None,
+        codec: str = "mp3",
     ):
         super().__init__(parent)
+        self.codec = codec
+        self.extension = "." + codec
         self.item_id = item_id
         self.url = url
         self.base_name = base_name
@@ -420,8 +424,8 @@ class DownloadWorker(QThread):
 
     @property
     def target_path(self) -> str:
-        """Ruta final esperada del MP3."""
-        return os.path.join(self.download_dir, self.base_name + ".mp3")
+        """Ruta final esperada del archivo (MP3 o WAV)."""
+        return os.path.join(self.download_dir, self.base_name + self.extension)
 
     def request_cancel(self) -> None:
         """Pide detener la descarga en el siguiente aviso de progreso."""
@@ -438,13 +442,7 @@ class DownloadWorker(QThread):
         options = {
             "format": "bestaudio/best",
             "outtmpl": os.path.join(self.download_dir, self.base_name + ".%(ext)s"),
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "320",
-                }
-            ],
+            "postprocessors": [self._postprocessor_options()],
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
@@ -466,6 +464,13 @@ class DownloadWorker(QThread):
                 self.failed.emit(self.item_id, "Cancelada")
             else:
                 self.failed.emit(self.item_id, describe_error(exc))
+
+    def _postprocessor_options(self) -> dict:
+        """Opciones de conversión: MP3 a 320 kbps, o WAV sin pérdida."""
+        options = {"key": "FFmpegExtractAudio", "preferredcodec": self.codec}
+        if self.codec == "mp3":
+            options["preferredquality"] = "320"
+        return options
 
     def _check_cancel(self) -> None:
         if self._cancel_requested:
@@ -490,13 +495,14 @@ class DownloadWorker(QThread):
         """Hook de yt-dlp para las etapas de postprocesado (conversión a MP3)."""
         self._check_cancel()
         if status.get("postprocessor") == "ExtractAudio" and status.get("status") == "started":
-            self._emit_status("Convirtiendo a 320kbps...")
+            label = "320kbps" if self.codec == "mp3" else "WAV"
+            self._emit_status(f"Convirtiendo a {label}...")
 
     def _remove_intermediate_files(self) -> None:
         """Borra restos de una descarga fallida o cancelada (sin tocar MP3 ni archivos antiguos)."""
         pattern = os.path.join(glob.escape(self.download_dir), glob.escape(self.base_name) + ".*")
         for path in glob.glob(pattern):
-            if path.lower().endswith(".mp3"):
+            if path.lower().endswith(self.extension):
                 continue
             try:
                 if os.path.getmtime(path) >= self._started_at - 1:
@@ -636,6 +642,12 @@ class MainWindow(QMainWindow):
         change_button.clicked.connect(self._choose_download_dir)
         open_button = QPushButton("Abrir carpeta")
         open_button.clicked.connect(self.open_download_dir)
+        self.format_combo = QComboBox()
+        self.format_combo.addItems(["MP3 320 kbps", "WAV (sin pérdida)"])
+        self.format_combo.setCurrentIndex(1 if self.config.get("audio_format") == "wav" else 0)
+        self.format_combo.currentIndexChanged.connect(self._on_format_changed)
+        top_row.addWidget(QLabel("Formato:"))
+        top_row.addWidget(self.format_combo)
         top_row.addWidget(QLabel("Carpeta:"))
         top_row.addWidget(self.path_edit, 1)
         top_row.addWidget(change_button)
@@ -726,6 +738,19 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Error", f"No se pudo guardar config.json: {exc}")
         self.statusBar().showMessage(f"Carpeta de descargas: {self.download_dir}")
+
+    def selected_codec(self) -> str:
+        """Devuelve el formato elegido: 'mp3' o 'wav'."""
+        return "wav" if self.format_combo.currentIndex() == 1 else "mp3"
+
+    def _on_format_changed(self, _index: int) -> None:
+        """Guarda el formato elegido. Solo afecta a las descargas que empiecen después."""
+        self.config["audio_format"] = self.selected_codec()
+        try:
+            save_config(self.config)
+        except OSError:
+            pass
+        self.statusBar().showMessage(f"Formato para nuevas descargas: {self.selected_codec().upper()}")
 
     def open_download_dir(self) -> None:
         """Abre la carpeta de descargas en el Explorador de Windows."""
@@ -849,7 +874,13 @@ class MainWindow(QMainWindow):
                 continue
             base_name = safe_filename(item.title)
             worker = DownloadWorker(
-                item_id, item.url, base_name, self.download_dir, self.ffmpeg_path, self
+                item_id,
+                item.url,
+                base_name,
+                self.download_dir,
+                self.ffmpeg_path,
+                self,
+                codec=self.selected_codec(),
             )
             worker.status_changed.connect(self._on_download_status)
             worker.succeeded.connect(self._on_download_succeeded)
