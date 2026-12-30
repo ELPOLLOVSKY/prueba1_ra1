@@ -24,7 +24,9 @@ import glob
 import json
 import os
 import re
+import sys
 import time
+import traceback
 from collections import deque
 from dataclasses import dataclass
 from itertools import count
@@ -59,9 +61,13 @@ from PyQt6.QtWidgets import (
 # Constantes de configuración
 # ---------------------------------------------------------------------------
 
-# Carpeta donde vive este script. config.json y ffmpeg.exe se buscan aquí.
+# Carpeta donde vive este script. config.json, ffmpeg.exe y error.log se buscan aquí.
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+LOG_PATH = os.path.join(APP_DIR, "error.log")
+
+# Carpeta que se crea junto al script para guardar las pistas por defecto.
+DEFAULT_TRACKS_DIR = os.path.join(APP_DIR, "pistas")
 
 # Máximo de descargas simultáneas en la cola.
 MAX_PARALLEL_DOWNLOADS = 2
@@ -218,6 +224,44 @@ def find_bundled_ffmpeg() -> Optional[str]:
         if os.path.isfile(candidate):
             return candidate
     return None
+
+
+def ensure_default_tracks_dir() -> str:
+    """Crea la carpeta 'pistas' junto al script si no existe y la devuelve."""
+    os.makedirs(DEFAULT_TRACKS_DIR, exist_ok=True)
+    return DEFAULT_TRACKS_DIR
+
+
+def log_message(text: str) -> None:
+    """Escribe un mensaje en error.log. Nunca lanza excepciones.
+
+    Se usa en lugar de print(), porque al ejecutar con pythonw no hay consola
+    y los errores se perderían.
+    """
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(f"[{stamp}] {text}\n")
+    except OSError:
+        pass
+
+
+def report_uncaught_exception(exc_type, exc_value, exc_traceback) -> None:
+    """Captura errores no controlados: los guarda en error.log y muestra un aviso.
+
+    PyQt6 cierra la aplicación sin aviso cuando una excepción escapa de un
+    slot o de un evento de la interfaz. Con este gancho la app sigue viva.
+    """
+    details = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
+    log_message("Error no controlado:\n" + details)
+    try:
+        QMessageBox.critical(
+            None,
+            "Error inesperado",
+            f"{exc_value}\n\nLos detalles se guardaron en error.log junto al programa.",
+        )
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -552,7 +596,8 @@ class MainWindow(QMainWindow):
         self.resize(1200, 800)
 
         self.config = load_config()
-        self.download_dir: Optional[str] = self._saved_download_dir()
+        # Carpeta guardada por el usuario o, si no hay, la carpeta 'pistas' junto al script.
+        self.download_dir: str = self._saved_download_dir() or ensure_default_tracks_dir()
         self.ffmpeg_path: Optional[str] = find_bundled_ffmpeg()
 
         # Solo MP3 descargados durante esta sesión (lo que se purga al salir).
@@ -568,12 +613,7 @@ class MainWindow(QMainWindow):
         self._id_counter = count(1)
 
         self._build_ui()
-
-        if self.download_dir:
-            self.path_edit.setText(self.download_dir)
-        else:
-            # Pide la carpeta al abrir, antes de permitir descargas.
-            QTimer.singleShot(200, lambda: self._choose_download_dir(mandatory=True))
+        self.path_edit.setText(self.download_dir)
 
         if self.ffmpeg_path is None:
             self.statusBar().showMessage(
@@ -593,7 +633,7 @@ class MainWindow(QMainWindow):
         self.path_edit.setReadOnly(True)
         self.path_edit.setPlaceholderText("Sin carpeta configurada")
         change_button = QPushButton("Cambiar carpeta")
-        change_button.clicked.connect(lambda: self._choose_download_dir(mandatory=False))
+        change_button.clicked.connect(self._choose_download_dir)
         open_button = QPushButton("Abrir carpeta")
         open_button.clicked.connect(self.open_download_dir)
         top_row.addWidget(QLabel("Carpeta:"))
@@ -673,27 +713,19 @@ class MainWindow(QMainWindow):
             return os.path.normpath(saved)
         return None
 
-    def _choose_download_dir(self, mandatory: bool) -> None:
+    def _choose_download_dir(self) -> None:
         """Abre el selector de carpeta y guarda la elección en config.json."""
-        if mandatory:
-            QMessageBox.information(
-                self,
-                "Carpeta requerida",
-                "Elige la carpeta donde se guardarán las descargas antes de empezar.",
-            )
-        start = self.download_dir or APP_DIR
-        chosen = QFileDialog.getExistingDirectory(self, "Elegir carpeta de descargas", start)
-        if chosen:
-            self.download_dir = os.path.normpath(chosen)
-            self.path_edit.setText(self.download_dir)
-            self.config["download_dir"] = self.download_dir
-            try:
-                save_config(self.config)
-            except OSError as exc:
-                QMessageBox.warning(self, "Error", f"No se pudo guardar config.json: {exc}")
-            self.statusBar().showMessage(f"Carpeta de descargas: {self.download_dir}")
-        elif mandatory and not self.download_dir:
-            self.statusBar().showMessage("Sin carpeta: elige una para poder descargar.")
+        chosen = QFileDialog.getExistingDirectory(self, "Elegir carpeta de descargas", self.download_dir)
+        if not chosen:
+            return
+        self.download_dir = os.path.normpath(chosen)
+        self.path_edit.setText(self.download_dir)
+        self.config["download_dir"] = self.download_dir
+        try:
+            save_config(self.config)
+        except OSError as exc:
+            QMessageBox.warning(self, "Error", f"No se pudo guardar config.json: {exc}")
+        self.statusBar().showMessage(f"Carpeta de descargas: {self.download_dir}")
 
     def open_download_dir(self) -> None:
         """Abre la carpeta de descargas en el Explorador de Windows."""
@@ -1013,13 +1045,19 @@ class MainWindow(QMainWindow):
 # Punto de entrada
 # ---------------------------------------------------------------------------
 
-def main() -> int:
-    import sys
-
-    app = QApplication(sys.argv)
+def run_app() -> int:
+    """Crea la aplicación gráfica y entra en su bucle de eventos."""
+    sys.excepthook = report_uncaught_exception
+    log_message("Inicio de VDJ YouTube Bridge")
+    app = QApplication.instance() or QApplication(sys.argv)
     window = MainWindow()
     window.show()
     return app.exec()
+
+
+def main() -> int:
+    """Punto de entrada cuando se ejecuta el archivo directamente."""
+    return run_app()
 
 
 if __name__ == "__main__":

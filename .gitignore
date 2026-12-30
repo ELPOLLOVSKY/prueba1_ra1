@@ -33,3 +33,7 @@ $RECYCLE.BIN/
 # ---- Editores ----
 .vscode/
 .idea/
+
+# ---- Pistas y registro de la aplicación ----
+pistas/
+error.log

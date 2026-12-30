@@ -8,7 +8,9 @@ Está pensada para un PC donde VirtualDJ no tiene acceso a internet: la descarga
 
 ```
 prueba1_ra1/
-├── vdj_youtube_bridge.py   # Script principal (interfaz PyQt6, descargas, BPM)
+├── VDJ_YouTube_Bridge.pyw  # Lanzador sin consola (doble clic)
+├── iniciar.bat             # Atajo para abrir el lanzador
+├── vdj_youtube_bridge.py   # Aplicación principal (interfaz PyQt6, descargas, BPM)
 ├── requirements.txt        # Dependencias de Python
 ├── .gitignore              # Excluye venv, config.json, MP3 y ffmpeg.exe
 └── README.md               # Esta documentación
@@ -53,16 +55,30 @@ Si la app muestra *FFmpeg no encontrado*, revisa que estos dos archivos estén e
 
 ## Ejecutar la aplicación
 
+La forma recomendada es abrir el lanzador sin consola. Así solo aparece la ventana de la aplicación:
+
+- Doble clic en **`iniciar.bat`**, o
+- Doble clic en **`VDJ_YouTube_Bridge.pyw`**.
+
+Si usas entorno virtual, también puedes ejecutar en PowerShell:
+
 ```powershell
-.\venv\Scripts\Activate.ps1
-python vdj_youtube_bridge.py
+.\venv\Scripts\pythonw.exe .\VDJ_YouTube_Bridge.pyw
 ```
 
-La primera vez, la app pide la carpeta de descargas. La elección se guarda en `config.json`, junto al script, y se usa en los siguientes inicios. Ese archivo no se sube a GitHub.
+Evita abrir `vdj_youtube_bridge.py` con doble clic: Windows abre una consola y, si hay un error, esa consola se cierra al instante.
+
+### Carpeta de las pistas
+
+Junto al programa se crea automáticamente la carpeta **`pistas`**, donde se guardan los MP3 por defecto. Puedes cambiarla con *Cambiar carpeta*; la elección se guarda en `config.json`, junto al script. Ese archivo no se sube a GitHub.
+
+### Si la aplicación no abre
+
+Revisa el archivo **`error.log`**, creado junto al programa. Ahí queda el detalle de cualquier error. Si el problema es una dependencia faltante, instala `requirements.txt` dentro del entorno virtual.
 
 ## Uso rápido
 
-1. **Carpeta:** usa *Cambiar carpeta* para elegir dónde se guardan los MP3. *Abrir carpeta* abre el Explorador de Windows en esa ruta.
+1. **Carpeta:** por defecto las pistas se guardan en `pistas`, junto al programa. Usa *Cambiar carpeta* para elegir otra. *Abrir carpeta* abre el Explorador de Windows en esa ruta.
 2. **Buscar:** escribe un texto o pega un enlace de YouTube y pulsa *Buscar* o Enter. Con un enlace, la app lee los datos del video sin descargarlo.
 3. **Solo Audio / Omitir Videoclips** (activado por defecto): agrega `audio` a la búsqueda, manda al final los videoclips oficiales o en vivo y marca con `[AUDIO / TOPIC]` los resultados de canales *- Topic* o con título de audio. Muestra hasta 8 resultados.
 4. **Encolar** añade la pista al final de la cola. **Bajar ya** la pone al frente.
