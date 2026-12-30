@@ -27,6 +27,7 @@ import re
 import sys
 import time
 import traceback
+import urllib.parse
 from collections import deque
 from dataclasses import dataclass
 from itertools import count
@@ -53,6 +54,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -75,6 +77,10 @@ MAX_PARALLEL_DOWNLOADS = 2
 
 # Resultados que trae yt-dlp de la búsqueda y máximo que se muestran.
 SEARCH_POOL_SIZE = 15
+# En búsqueda por artista se piden más resultados para encontrar sus canciones.
+SEARCH_POOL_SIZE_ARTIST = 30
+# Filtros de orden de YouTube (códigos sp de la página de resultados).
+SORT_PARAMS = {"date": "CAI%3D", "views": "CAM%3D"}
 MAX_SHOWN_RESULTS = 8
 
 # Dominios aceptados para tratar el texto como enlace directo.
@@ -143,6 +149,7 @@ def _any_term_regex(terms: tuple[str, ...]) -> re.Pattern[str]:
 
 EXCLUDED_RE = _any_term_regex(EXCLUDED_TERMS)
 PRIORITY_RE = _any_term_regex(PRIORITY_TERMS)
+KARAOKE_RE = _any_term_regex(("karaoke", "instrumental", "sin voz", "backing track"))
 JUNK_BRACKET_RE = re.compile(
     r"[\(\[][^\(\)\[\]]*(?:"
     + "|".join(_term_pattern(term) for term in JUNK_TERMS)
@@ -345,11 +352,14 @@ class SearchWorker(QThread):
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, text: str, is_link: bool, audio_only: bool, parent=None):
+    def __init__(self, text: str, is_link: bool, options: dict, parent=None):
         super().__init__(parent)
         self.text = text
         self.is_link = is_link
-        self.audio_only = audio_only
+        self.audio_only = options.get("audio_only", True)
+        self.karaoke = options.get("karaoke", False)
+        self.artist_mode = options.get("artist_mode", False)
+        self.sort = options.get("sort", "relevance")
 
     def run(self) -> None:
         try:
@@ -374,23 +384,47 @@ class SearchWorker(QThread):
         return [result] if result else []
 
     def _search_text(self) -> list[dict]:
-        """Busca texto libre en YouTube y aplica el filtro anti-videoclips si está activo."""
+        """Busca según el texto, el orden elegido y los filtros activos."""
         query = self.text
+        if self.karaoke and "karaoke" not in query.lower():
+            query = f"{query} karaoke"
         if self.audio_only and "audio" not in query.lower():
             query = f"{query} audio"
-        options = {
-            "format": "bestaudio/best",
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-        }
+
+        options = {"quiet": True, "no_warnings": True, "extract_flat": True}
+        if self.sort == "relevance":
+            pool = SEARCH_POOL_SIZE_ARTIST if self.artist_mode else SEARCH_POOL_SIZE
+            target = f"ytsearch{pool}:{query}"
+        else:
+            # Página de resultados de YouTube con el filtro de orden elegido.
+            encoded = urllib.parse.quote_plus(query)
+            target = f"https://www.youtube.com/results?search_query={encoded}&sp={SORT_PARAMS[self.sort]}"
+
         with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(f"ytsearch{SEARCH_POOL_SIZE}:{query}", download=False)
+            info = ydl.extract_info(target, download=False)
         raw_entries = [entry for entry in ((info or {}).get("entries") or []) if entry]
-        results = [result for result in (entry_to_result(entry) for entry in raw_entries) if result]
+        results = [result for result in (entry_to_result(e) for e in raw_entries) if result]
         if self.audio_only:
             results = apply_audio_filter(results)
-        return results[:MAX_SHOWN_RESULTS]
+        return self._rank(results)[:MAX_SHOWN_RESULTS]
+
+    def _rank(self, results: list[dict]) -> list[dict]:
+        """Reordena manteniendo el orden de YouTube dentro de cada grupo.
+
+        Videoclips al final; luego resultados de karaoke o del artista buscado.
+        En orden 'Relevancia' también se respetan las etiquetas AUDIO / TOPIC.
+        """
+        wanted_artist = self.text.lower()
+
+        def sort_key(result: dict) -> tuple:
+            title = result["title"]
+            penalized = self.audio_only and EXCLUDED_RE.search(title) is not None
+            artist_hit = self.artist_mode and wanted_artist in (result["channel_raw"] or "").lower()
+            karaoke_hit = self.karaoke and KARAOKE_RE.search(title) is not None
+            priority_hit = self.sort == "relevance" and result.get("priority", False)
+            return (penalized, not artist_hit, not karaoke_hit, not priority_hit)
+
+        return sorted(results, key=sort_key)
 
 
 class DownloadWorker(QThread):
@@ -599,7 +633,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("VDJ YouTube Bridge")
-        self.resize(1200, 800)
+        self.resize(560, 700)
 
         self.config = load_config()
         # Carpeta guardada por el usuario o, si no hay, la carpeta 'pistas' junto al script.
@@ -629,79 +663,93 @@ class MainWindow(QMainWindow):
     # ----- Construcción de la interfaz -------------------------------------
 
     def _build_ui(self) -> None:
+        """Construye una interfaz compacta, pensada para ventanas angostas."""
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(4)
 
-        # Barra superior: carpeta de descarga.
-        top_row = QHBoxLayout()
+        # Fila 1: carpeta y formato.
+        folder_row = QHBoxLayout()
         self.path_edit = QLineEdit()
         self.path_edit.setReadOnly(True)
         self.path_edit.setPlaceholderText("Sin carpeta configurada")
-        change_button = QPushButton("Cambiar carpeta")
-        change_button.clicked.connect(self._choose_download_dir)
-        open_button = QPushButton("Abrir carpeta")
-        open_button.clicked.connect(self.open_download_dir)
         self.format_combo = QComboBox()
-        self.format_combo.addItems(["MP3 320 kbps", "WAV (sin pérdida)"])
+        self.format_combo.addItems(["MP3 320 kbps", "WAV"])
         self.format_combo.setCurrentIndex(1 if self.config.get("audio_format") == "wav" else 0)
         self.format_combo.currentIndexChanged.connect(self._on_format_changed)
-        top_row.addWidget(QLabel("Formato:"))
-        top_row.addWidget(self.format_combo)
-        top_row.addWidget(QLabel("Carpeta:"))
-        top_row.addWidget(self.path_edit, 1)
-        top_row.addWidget(change_button)
-        top_row.addWidget(open_button)
-        root.addLayout(top_row)
+        change_button = QPushButton("Carpeta...")
+        change_button.clicked.connect(self._choose_download_dir)
+        open_button = QPushButton("Abrir")
+        open_button.clicked.connect(self.open_download_dir)
+        folder_row.addWidget(self.path_edit, 1)
+        folder_row.addWidget(self.format_combo)
+        folder_row.addWidget(change_button)
+        folder_row.addWidget(open_button)
+        root.addLayout(folder_row)
 
-        # Búsqueda y filtro anti-videoclips.
+        # Fila 2: búsqueda.
         search_row = QHBoxLayout()
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Escribe una búsqueda o pega un enlace de YouTube")
+        self.search_edit.setPlaceholderText("Canción, artista o enlace de YouTube")
         self.search_edit.returnPressed.connect(self.start_search)
         self.search_button = QPushButton("Buscar")
         self.search_button.clicked.connect(self.start_search)
-        self.audio_only_check = QCheckBox("Solo Audio / Omitir Videoclips")
-        self.audio_only_check.setChecked(True)
         search_row.addWidget(self.search_edit, 1)
-        search_row.addWidget(self.audio_only_check)
         search_row.addWidget(self.search_button)
         root.addLayout(search_row)
 
-        # Resultados de búsqueda (máximo 8).
+        # Fila 3: modo, orden y filtros.
+        options_row = QHBoxLayout()
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["Por canción", "Por artista"])
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItems(["Relevancia", "Más nuevos", "Más vistos"])
+        self.audio_only_check = QCheckBox("Solo audio")
+        self.audio_only_check.setChecked(True)
+        self.karaoke_check = QCheckBox("Karaoke / sin voz")
+        options_row.addWidget(self.mode_combo)
+        options_row.addWidget(self.sort_combo)
+        options_row.addWidget(self.audio_only_check)
+        options_row.addWidget(self.karaoke_check)
+        root.addLayout(options_row)
+
+        # Resultados (máximo 8).
         self.results_table = QTableWidget(0, 4)
-        self.results_table.setHorizontalHeaderLabels(["Título", "Canal / Artista", "Duración", "Acciones"])
+        self.results_table.setHorizontalHeaderLabels(["Título", "Canal / Artista", "Duración", ""])
         self._configure_table(self.results_table)
         header = self.results_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.results_table.setColumnWidth(1, 110)
         root.addWidget(self.results_table, 3)
 
-        # Zona inferior: cola de descargas y listas para mezclar.
-        bottom_row = QHBoxLayout()
-
-        queue_group = QGroupBox("Cola de Descargas")
-        queue_layout = QVBoxLayout(queue_group)
+        # Pestañas: cola y listas para mezclar (así caben en una ventana angosta).
+        self.tabs = QTabWidget()
+        queue_page = QWidget()
+        queue_layout = QVBoxLayout(queue_page)
+        queue_layout.setContentsMargins(0, 0, 0, 0)
         self.queue_table = QTableWidget(0, 2)
         self.queue_table.setHorizontalHeaderLabels(["Pista", "Estado"])
         self._configure_table(self.queue_table)
         queue_header = self.queue_table.horizontalHeader()
         queue_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        queue_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        queue_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         queue_layout.addWidget(self.queue_table)
 
-        ready_group = QGroupBox("Listas para mezclar (arrastra cada pista a un deck de VirtualDJ 8)")
-        ready_layout = QVBoxLayout(ready_group)
+        ready_page = QWidget()
+        ready_layout = QVBoxLayout(ready_page)
+        ready_layout.setContentsMargins(0, 0, 0, 0)
         self.ready_list = ReadyTracksList()
         ready_layout.addWidget(self.ready_list)
 
-        bottom_row.addWidget(queue_group, 1)
-        bottom_row.addWidget(ready_group, 1)
-        root.addLayout(bottom_row, 2)
+        self.tabs.addTab(queue_page, "Cola de descargas")
+        self.tabs.addTab(ready_page, "Listas para mezclar (arrastrar)")
+        root.addWidget(self.tabs, 2)
 
-        # Pie: gestión de sesión.
         footer_row = QHBoxLayout()
         footer_row.addStretch(1)
         clean_button = QPushButton("Finalizar / Limpiar Sesión")
@@ -774,12 +822,18 @@ class MainWindow(QMainWindow):
             return
 
         is_link = is_youtube_link(text)
+        options = {
+            "audio_only": self.audio_only_check.isChecked(),
+            "karaoke": self.karaoke_check.isChecked(),
+            "artist_mode": self.mode_combo.currentIndex() == 1,
+            "sort": ["relevance", "date", "views"][self.sort_combo.currentIndex()],
+        }
         self.search_button.setEnabled(False)
         self.results_table.setRowCount(0)
         self.search_results = []
         self.statusBar().showMessage("Buscando en YouTube...")
 
-        worker = SearchWorker(text, is_link, self.audio_only_check.isChecked(), self)
+        worker = SearchWorker(text, is_link, options, self)
         worker.succeeded.connect(self._on_search_succeeded)
         worker.failed.connect(self._on_search_failed)
         worker.finished.connect(lambda: self.search_button.setEnabled(True))
@@ -955,6 +1009,7 @@ class MainWindow(QMainWindow):
         self.ready_list.addItem(list_item)
         self.ready_list.setItemWidget(list_item, row_widget)
         self.ready_widgets[path] = (list_item, bpm_label)
+        self.tabs.setCurrentIndex(1)
 
         worker = BpmWorker(path, self)
         worker.finished_analysis.connect(self._on_bpm_result)
