@@ -37,3 +37,7 @@ $RECYCLE.BIN/
 # ---- Pistas y registro de la aplicación ----
 pistas/
 error.log
+
+# ---- Entorno local de dependencias y temporales ----
+pylibs/
+tmp/
