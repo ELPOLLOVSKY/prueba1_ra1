@@ -1,0 +1,8 @@
+# Dependencias de vdj_youtube_bridge.py (Windows 11, Python 3.10+)
+# Los mínimos indicados son versiones probadas con esta API. Para fijar las
+# versiones exactas instaladas en tu PC, ejecuta: pip freeze > requirements.lock.txt
+PyQt6>=6.6.0
+yt-dlp>=2024.8.6
+librosa>=0.10.2
+numpy>=1.24
+soundfile>=0.12.1
