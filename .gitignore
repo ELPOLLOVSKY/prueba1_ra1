@@ -1,0 +1,35 @@
+# ---- Entornos virtuales ----
+venv/
+.venv/
+env/
+
+# ---- Python compilado ----
+__pycache__/
+*.py[cod]
+
+# ---- Datos locales de la aplicación ----
+config.json
+
+# ---- Audio y descargas (no subir archivos pesados) ----
+*.mp3
+*.m4a
+*.webm
+*.opus
+*.part
+*.ytdl
+descargas/
+downloads/
+
+# ---- Binarios de FFmpeg ----
+ffmpeg.exe
+ffprobe.exe
+ffplay.exe
+
+# ---- Windows ----
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# ---- Editores ----
+.vscode/
+.idea/

@@ -1,0 +1,1026 @@
+#!/usr/bin/env python3
+"""
+vdj_youtube_bridge.py
+=====================
+
+Buscador, descargador en cola y analizador de BPM de YouTube.
+
+Descarga pistas en MP3 de 320 kbps a una carpeta local para mezclarlas en
+VirtualDJ 8. La lista "Listas para mezclar" permite arrastrar cada pista
+directamente a un deck de VirtualDJ como archivo local.
+
+Requisitos:
+    - Python 3.10 o superior en Windows 11.
+    - Dependencias de requirements.txt.
+    - ffmpeg.exe y ffprobe.exe junto a este script, o disponibles en el PATH.
+
+Todas las operaciones de red, descarga, conversión y análisis de BPM se
+ejecutan en hilos QThread separados para que la interfaz no se congele.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import time
+from collections import deque
+from dataclasses import dataclass
+from itertools import count
+from typing import Optional
+
+import yt_dlp
+from PyQt6.QtCore import QMimeData, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+# ---------------------------------------------------------------------------
+# Constantes de configuración
+# ---------------------------------------------------------------------------
+
+# Carpeta donde vive este script. config.json y ffmpeg.exe se buscan aquí.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+
+# Máximo de descargas simultáneas en la cola.
+MAX_PARALLEL_DOWNLOADS = 2
+
+# Resultados que trae yt-dlp de la búsqueda y máximo que se muestran.
+SEARCH_POOL_SIZE = 15
+MAX_SHOWN_RESULTS = 8
+
+# Dominios aceptados para tratar el texto como enlace directo.
+ALLOWED_LINK_HOSTS = ("youtube.com", "youtu.be")
+
+# Términos que se penalizan (van al final) cuando el filtro anti-videoclips está activo.
+EXCLUDED_TERMS = (
+    "official video",
+    "music video",
+    "videoclip",
+    "video oficial",
+    "m/v",
+    "en vivo",
+    "live",
+    "concert",
+    "concierto",
+)
+
+# Términos que priorizan un resultado y disparan la etiqueta [AUDIO / TOPIC].
+PRIORITY_TERMS = ("audio", "official audio", "lyrics", "letra", "audio oficial")
+
+# Sufijos basura que se eliminan de los títulos cuando aparecen entre paréntesis o corchetes.
+JUNK_TERMS = (
+    "official audio",
+    "audio oficial",
+    "official video",
+    "video oficial",
+    "music video",
+    "videoclip",
+    "lyrics",
+    "lyric",
+    "letra",
+    "topic",
+    "hd",
+    "hq",
+    "4k",
+    "visualizer",
+    "m/v",
+)
+
+# Nombres reservados por Windows que no pueden usarse como nombre de archivo.
+RESERVED_WINDOWS_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{number}" for number in range(1, 10)),
+    *(f"LPT{number}" for number in range(1, 10)),
+}
+
+
+# ---------------------------------------------------------------------------
+# Expresiones regulares y utilidades de texto
+# ---------------------------------------------------------------------------
+
+def _term_pattern(term: str) -> str:
+    """Convierte un término en un patrón con bordes de palabra y espacios flexibles.
+
+    Así "live" no coincide dentro de "deliver" y "official audio" acepta
+    cualquier cantidad de espacios entre sus palabras.
+    """
+    return r"(?<!\w)" + re.escape(term).replace(r"\ ", r"\s+") + r"(?!\w)"
+
+
+def _any_term_regex(terms: tuple[str, ...]) -> re.Pattern[str]:
+    """Compila una expresión que coincide con cualquiera de los términos, sin distinguir mayúsculas."""
+    return re.compile("|".join(_term_pattern(term) for term in terms), re.IGNORECASE)
+
+
+EXCLUDED_RE = _any_term_regex(EXCLUDED_TERMS)
+PRIORITY_RE = _any_term_regex(PRIORITY_TERMS)
+JUNK_BRACKET_RE = re.compile(
+    r"[\(\[][^\(\)\[\]]*(?:"
+    + "|".join(_term_pattern(term) for term in JUNK_TERMS)
+    + r")[^\(\)\[\]]*[\)\]]",
+    re.IGNORECASE,
+)
+TOPIC_SUFFIX_RE = re.compile(r"\s*-\s*Topic\s*$", re.IGNORECASE)
+INVALID_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def clean_title(raw: str) -> str:
+    """Quita sufijos basura como (Official Audio), [Lyrics], (Topic) o [HD] del título."""
+    text = raw or ""
+    while True:
+        new_text = JUNK_BRACKET_RE.sub(" ", text)
+        if new_text == text:
+            break
+        text = new_text
+    text = re.sub(r"\s+", " ", text).strip(" -_.")
+    return text or "Sin título"
+
+
+def safe_filename(raw: str, max_length: int = 180) -> str:
+    """Devuelve un nombre de archivo válido para Windows, sin el extensión."""
+    name = INVALID_FILENAME_CHARS_RE.sub("", clean_title(raw))
+    name = re.sub(r"\s+", " ", name).strip().rstrip(". ")
+    if not name:
+        name = "pista"
+    if name.split(".")[0].upper() in RESERVED_WINDOWS_NAMES:
+        name = "_" + name
+    return name[:max_length].rstrip(". ")
+
+
+def clean_channel(raw: str) -> str:
+    """Quita el sufijo '- Topic' que YouTube añade a los canales de artista."""
+    text = TOPIC_SUFFIX_RE.sub("", raw or "").strip()
+    return text or "Desconocido"
+
+
+def format_duration(seconds) -> str:
+    """Formatea segundos como MM:SS."""
+    if not seconds:
+        return "--:--"
+    total = int(seconds)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def is_youtube_link(text: str) -> bool:
+    """Indica si el texto es un enlace http(s) a YouTube."""
+    lowered = text.lower()
+    return lowered.startswith(("http://", "https://")) and any(
+        host in lowered for host in ALLOWED_LINK_HOSTS
+    )
+
+
+# ---------------------------------------------------------------------------
+# Configuración persistente (config.json junto al script)
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    """Carga config.json. Si no existe o está dañado, devuelve un diccionario vacío."""
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_config(data: dict) -> None:
+    """Guarda config.json junto al script."""
+    with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False)
+
+
+def find_bundled_ffmpeg() -> Optional[str]:
+    """Devuelve la ruta de ffmpeg junto al script, o None para usar el PATH del sistema."""
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        candidate = os.path.join(APP_DIR, name)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Procesamiento de metadatos y filtro anti-videoclips
+# ---------------------------------------------------------------------------
+
+def build_video_url(info: dict) -> Optional[str]:
+    """Obtiene una URL de video a partir de un resultado de yt-dlp (plano o completo)."""
+    if info.get("webpage_url"):
+        return info["webpage_url"]
+    raw = info.get("url") or ""
+    if raw.startswith("http"):
+        return raw
+    video_id = info.get("id") or raw
+    return f"https://www.youtube.com/watch?v={video_id}" if video_id else None
+
+
+def entry_to_result(info: dict) -> Optional[dict]:
+    """Convierte un resultado de yt-dlp en el diccionario que usa la interfaz."""
+    url = build_video_url(info)
+    if not url:
+        return None
+    raw_channel = info.get("channel") or info.get("uploader") or info.get("artist") or ""
+    return {
+        "title": info.get("title") or "Sin título",
+        "channel_raw": raw_channel,
+        "channel": clean_channel(raw_channel),
+        "duration": info.get("duration"),
+        "url": url,
+        "priority": False,
+    }
+
+
+def apply_audio_filter(results: list[dict]) -> list[dict]:
+    """Ordena resultados: prioritarios primero, neutros después y videoclips al final.
+
+    Marca cada resultado con 'priority' si su canal termina en '- Topic' o
+    su título contiene un término de audio.
+    """
+    preferred: list[dict] = []
+    neutral: list[dict] = []
+    penalized: list[dict] = []
+    for result in results:
+        is_topic = TOPIC_SUFFIX_RE.search(result["channel_raw"] or "") is not None
+        result["priority"] = is_topic or PRIORITY_RE.search(result["title"]) is not None
+        if EXCLUDED_RE.search(result["title"]):
+            penalized.append(result)
+        elif result["priority"]:
+            preferred.append(result)
+        else:
+            neutral.append(result)
+    return preferred + neutral + penalized
+
+
+def describe_error(exc: Exception) -> str:
+    """Convierte una excepción de descarga en un mensaje claro para el estado."""
+    text = str(exc)
+    lowered = text.lower()
+    if "ffmpeg" in lowered and "not found" in lowered:
+        return (
+            "FFmpeg no encontrado. Copia ffmpeg.exe y ffprobe.exe junto a este script "
+            "o agrégalos al PATH de Windows."
+        )
+    if "ffprobe" in lowered and "not found" in lowered:
+        return "ffprobe no encontrado. Copia ffprobe.exe junto a este script o agrégalo al PATH."
+    return text.replace("ERROR: ", "").strip() or exc.__class__.__name__
+
+
+# ---------------------------------------------------------------------------
+# Hilos de trabajo (QThread)
+# ---------------------------------------------------------------------------
+
+class DownloadCancelledError(Exception):
+    """Se lanza desde los hooks de yt-dlp para detener una descarga en curso."""
+
+
+class SearchWorker(QThread):
+    """Ejecuta la búsqueda o la lectura de metadatos de un enlace fuera del hilo de la interfaz."""
+
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, text: str, is_link: bool, audio_only: bool, parent=None):
+        super().__init__(parent)
+        self.text = text
+        self.is_link = is_link
+        self.audio_only = audio_only
+
+    def run(self) -> None:
+        try:
+            results = self._read_link() if self.is_link else self._search_text()
+            self.succeeded.emit(results)
+        except Exception as exc:  # Cualquier error de red o de yt-dlp llega a la interfaz.
+            self.failed.emit(f"No se pudo completar la búsqueda: {exc}")
+
+    def _read_link(self) -> list[dict]:
+        """Obtiene los metadatos de un enlace directo sin descargar el video."""
+        options = {"quiet": True, "no_warnings": True, "noplaylist": True}
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(self.text, download=False)
+        if not info:
+            return []
+        if "entries" in info:
+            entries = [entry for entry in (info.get("entries") or []) if entry]
+            info = entries[0] if entries else None
+            if info is None:
+                return []
+        result = entry_to_result(info)
+        return [result] if result else []
+
+    def _search_text(self) -> list[dict]:
+        """Busca texto libre en YouTube y aplica el filtro anti-videoclips si está activo."""
+        query = self.text
+        if self.audio_only and "audio" not in query.lower():
+            query = f"{query} audio"
+        options = {
+            "format": "bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+        }
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(f"ytsearch{SEARCH_POOL_SIZE}:{query}", download=False)
+        raw_entries = [entry for entry in ((info or {}).get("entries") or []) if entry]
+        results = [result for result in (entry_to_result(entry) for entry in raw_entries) if result]
+        if self.audio_only:
+            results = apply_audio_filter(results)
+        return results[:MAX_SHOWN_RESULTS]
+
+
+class DownloadWorker(QThread):
+    """Descarga una pista, la convierte a MP3 de 320 kbps y reporta su estado."""
+
+    status_changed = pyqtSignal(str, str)   # item_id, texto de estado
+    succeeded = pyqtSignal(str, str, str)   # item_id, ruta del MP3, nota ("" si es nueva)
+    failed = pyqtSignal(str, str)           # item_id, mensaje de error
+
+    def __init__(
+        self,
+        item_id: str,
+        url: str,
+        base_name: str,
+        download_dir: str,
+        ffmpeg_path: Optional[str],
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.item_id = item_id
+        self.url = url
+        self.base_name = base_name
+        self.download_dir = download_dir
+        self.ffmpeg_path = ffmpeg_path
+        self._cancel_requested = False
+        self._started_at = 0.0
+        self._last_status = ""
+
+    @property
+    def target_path(self) -> str:
+        """Ruta final esperada del MP3."""
+        return os.path.join(self.download_dir, self.base_name + ".mp3")
+
+    def request_cancel(self) -> None:
+        """Pide detener la descarga en el siguiente aviso de progreso."""
+        self._cancel_requested = True
+
+    def run(self) -> None:
+        target = self.target_path
+        # Si el archivo ya existe en la carpeta, no se vuelve a descargar.
+        if os.path.isfile(target):
+            self.succeeded.emit(self.item_id, target, "ya existía en la carpeta")
+            return
+
+        self._started_at = time.time()
+        options = {
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join(self.download_dir, self.base_name + ".%(ext)s"),
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "320",
+                }
+            ],
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "progress_hooks": [self._on_progress],
+            "postprocessor_hooks": [self._on_postprocess],
+        }
+        if self.ffmpeg_path:
+            options["ffmpeg_location"] = self.ffmpeg_path
+
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                ydl.download([self.url])
+            if not os.path.isfile(target):
+                raise RuntimeError("La conversión terminó pero no se encontró el MP3 esperado.")
+            self.succeeded.emit(self.item_id, target, "")
+        except Exception as exc:
+            self._remove_intermediate_files()
+            if self._cancel_requested:
+                self.failed.emit(self.item_id, "Cancelada")
+            else:
+                self.failed.emit(self.item_id, describe_error(exc))
+
+    def _check_cancel(self) -> None:
+        if self._cancel_requested:
+            raise DownloadCancelledError("cancelada por el usuario")
+
+    def _emit_status(self, text: str) -> None:
+        if text != self._last_status:
+            self._last_status = text
+            self.status_changed.emit(self.item_id, text)
+
+    def _on_progress(self, status: dict) -> None:
+        """Hook de yt-dlp para el progreso de la descarga."""
+        self._check_cancel()
+        state = status.get("status")
+        if state == "downloading":
+            percent = (status.get("_percent_str") or "").strip()
+            self._emit_status(f"Descargando... {percent}".rstrip())
+        elif state == "finished":
+            self._emit_status("Descarga completa, preparando conversión...")
+
+    def _on_postprocess(self, status: dict) -> None:
+        """Hook de yt-dlp para las etapas de postprocesado (conversión a MP3)."""
+        self._check_cancel()
+        if status.get("postprocessor") == "ExtractAudio" and status.get("status") == "started":
+            self._emit_status("Convirtiendo a 320kbps...")
+
+    def _remove_intermediate_files(self) -> None:
+        """Borra restos de una descarga fallida o cancelada (sin tocar MP3 ni archivos antiguos)."""
+        pattern = os.path.join(glob.escape(self.download_dir), glob.escape(self.base_name) + ".*")
+        for path in glob.glob(pattern):
+            if path.lower().endswith(".mp3"):
+                continue
+            try:
+                if os.path.getmtime(path) >= self._started_at - 1:
+                    os.remove(path)
+            except OSError:
+                pass
+
+
+class BpmWorker(QThread):
+    """Calcula el BPM de 45 segundos centrales de una pista."""
+
+    finished_analysis = pyqtSignal(str, object)  # ruta, BPM (float) o None si falla
+
+    def __init__(self, path: str, parent=None):
+        super().__init__(parent)
+        self.path = path
+
+    def run(self) -> None:
+        self.finished_analysis.emit(self.path, analyze_bpm(self.path))
+
+
+def analyze_bpm(path: str) -> Optional[float]:
+    """Estima el BPM con librosa. Devuelve None si el análisis falla; nunca lanza excepciones."""
+    try:
+        import librosa
+        import numpy as np  # noqa: F401  (librosa depende de numpy; se importa para validar el entorno)
+
+        sample_rate = 22050
+        samples, sample_rate = librosa.load(
+            path, sr=sample_rate, mono=True, offset=15.0, duration=45.0
+        )
+        # Si la pista dura menos de 20 segundos, el desplazamiento deja el audio casi vacío.
+        if samples.size < sample_rate * 5:
+            samples, sample_rate = librosa.load(
+                path, sr=sample_rate, mono=True, offset=0.0, duration=45.0
+            )
+        if samples.size == 0:
+            return None
+        tempo, _beats = librosa.beat.beat_track(y=samples, sr=sample_rate)
+        bpm = float(tempo.item()) if hasattr(tempo, "item") else float(tempo)
+        if bpm <= 0 or bpm != bpm:  # bpm != bpm detecta NaN
+            return None
+        return round(bpm, 1)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Widgets personalizados
+# ---------------------------------------------------------------------------
+
+class ReadyTracksList(QListWidget):
+    """Lista de pistas listas. Cada fila se arrastra como archivo local hacia VirtualDJ 8."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setSpacing(2)
+
+    def mimeData(self, items):  # noqa: N802  (firma de Qt)
+        """Devuelve las rutas locales de las filas arrastradas como URLs de archivo."""
+        mime = QMimeData()
+        urls = []
+        for item in items:
+            path = item.data(Qt.ItemDataRole.UserRole)
+            if path and os.path.isfile(path):
+                urls.append(QUrl.fromLocalFile(path))
+        mime.setUrls(urls)
+        return mime
+
+
+@dataclass
+class QueueItem:
+    """Una pista en la cola de descargas."""
+
+    item_id: str
+    title: str
+    url: str
+    priority: bool
+    path: str = ""
+    status: str = "En espera"
+
+
+# ---------------------------------------------------------------------------
+# Ventana principal
+# ---------------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    """Ventana principal: búsqueda, cola de descargas, listas para mezclar y gestión de sesión."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("VDJ YouTube Bridge")
+        self.resize(1200, 800)
+
+        self.config = load_config()
+        self.download_dir: Optional[str] = self._saved_download_dir()
+        self.ffmpeg_path: Optional[str] = find_bundled_ffmpeg()
+
+        # Solo MP3 descargados durante esta sesión (lo que se purga al salir).
+        self.session_files: set[str] = set()
+        self.queue_items: dict[str, QueueItem] = {}
+        self.queue_status_cells: dict[str, QTableWidgetItem] = {}
+        self.pending: deque[str] = deque()
+        self.active_downloads: dict[str, DownloadWorker] = {}
+        self.bpm_workers: set[BpmWorker] = set()
+        self.ready_widgets: dict[str, tuple[QListWidgetItem, QLabel]] = {}
+        self.search_results: list[dict] = []
+        self.search_worker: Optional[SearchWorker] = None
+        self._id_counter = count(1)
+
+        self._build_ui()
+
+        if self.download_dir:
+            self.path_edit.setText(self.download_dir)
+        else:
+            # Pide la carpeta al abrir, antes de permitir descargas.
+            QTimer.singleShot(200, lambda: self._choose_download_dir(mandatory=True))
+
+        if self.ffmpeg_path is None:
+            self.statusBar().showMessage(
+                "ffmpeg.exe no está junto al script; se usará el PATH del sistema."
+            )
+
+    # ----- Construcción de la interfaz -------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+
+        # Barra superior: carpeta de descarga.
+        top_row = QHBoxLayout()
+        self.path_edit = QLineEdit()
+        self.path_edit.setReadOnly(True)
+        self.path_edit.setPlaceholderText("Sin carpeta configurada")
+        change_button = QPushButton("Cambiar carpeta")
+        change_button.clicked.connect(lambda: self._choose_download_dir(mandatory=False))
+        open_button = QPushButton("Abrir carpeta")
+        open_button.clicked.connect(self.open_download_dir)
+        top_row.addWidget(QLabel("Carpeta:"))
+        top_row.addWidget(self.path_edit, 1)
+        top_row.addWidget(change_button)
+        top_row.addWidget(open_button)
+        root.addLayout(top_row)
+
+        # Búsqueda y filtro anti-videoclips.
+        search_row = QHBoxLayout()
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Escribe una búsqueda o pega un enlace de YouTube")
+        self.search_edit.returnPressed.connect(self.start_search)
+        self.search_button = QPushButton("Buscar")
+        self.search_button.clicked.connect(self.start_search)
+        self.audio_only_check = QCheckBox("Solo Audio / Omitir Videoclips")
+        self.audio_only_check.setChecked(True)
+        search_row.addWidget(self.search_edit, 1)
+        search_row.addWidget(self.audio_only_check)
+        search_row.addWidget(self.search_button)
+        root.addLayout(search_row)
+
+        # Resultados de búsqueda (máximo 8).
+        self.results_table = QTableWidget(0, 4)
+        self.results_table.setHorizontalHeaderLabels(["Título", "Canal / Artista", "Duración", "Acciones"])
+        self._configure_table(self.results_table)
+        header = self.results_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        root.addWidget(self.results_table, 3)
+
+        # Zona inferior: cola de descargas y listas para mezclar.
+        bottom_row = QHBoxLayout()
+
+        queue_group = QGroupBox("Cola de Descargas")
+        queue_layout = QVBoxLayout(queue_group)
+        self.queue_table = QTableWidget(0, 2)
+        self.queue_table.setHorizontalHeaderLabels(["Pista", "Estado"])
+        self._configure_table(self.queue_table)
+        queue_header = self.queue_table.horizontalHeader()
+        queue_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        queue_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        queue_layout.addWidget(self.queue_table)
+
+        ready_group = QGroupBox("Listas para mezclar (arrastra cada pista a un deck de VirtualDJ 8)")
+        ready_layout = QVBoxLayout(ready_group)
+        self.ready_list = ReadyTracksList()
+        ready_layout.addWidget(self.ready_list)
+
+        bottom_row.addWidget(queue_group, 1)
+        bottom_row.addWidget(ready_group, 1)
+        root.addLayout(bottom_row, 2)
+
+        # Pie: gestión de sesión.
+        footer_row = QHBoxLayout()
+        footer_row.addStretch(1)
+        clean_button = QPushButton("Finalizar / Limpiar Sesión")
+        clean_button.clicked.connect(self.finish_session)
+        footer_row.addWidget(clean_button)
+        root.addLayout(footer_row)
+
+    @staticmethod
+    def _configure_table(table: QTableWidget) -> None:
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(38)
+
+    # ----- Carpeta de descarga -------------------------------------------
+
+    def _saved_download_dir(self) -> Optional[str]:
+        """Devuelve la carpeta guardada en config.json si todavía existe."""
+        saved = self.config.get("download_dir")
+        if isinstance(saved, str) and os.path.isdir(saved):
+            return os.path.normpath(saved)
+        return None
+
+    def _choose_download_dir(self, mandatory: bool) -> None:
+        """Abre el selector de carpeta y guarda la elección en config.json."""
+        if mandatory:
+            QMessageBox.information(
+                self,
+                "Carpeta requerida",
+                "Elige la carpeta donde se guardarán las descargas antes de empezar.",
+            )
+        start = self.download_dir or APP_DIR
+        chosen = QFileDialog.getExistingDirectory(self, "Elegir carpeta de descargas", start)
+        if chosen:
+            self.download_dir = os.path.normpath(chosen)
+            self.path_edit.setText(self.download_dir)
+            self.config["download_dir"] = self.download_dir
+            try:
+                save_config(self.config)
+            except OSError as exc:
+                QMessageBox.warning(self, "Error", f"No se pudo guardar config.json: {exc}")
+            self.statusBar().showMessage(f"Carpeta de descargas: {self.download_dir}")
+        elif mandatory and not self.download_dir:
+            self.statusBar().showMessage("Sin carpeta: elige una para poder descargar.")
+
+    def open_download_dir(self) -> None:
+        """Abre la carpeta de descargas en el Explorador de Windows."""
+        if not self.download_dir or not os.path.isdir(self.download_dir):
+            QMessageBox.warning(self, "Sin carpeta", "Configura primero una carpeta de descarga válida.")
+            return
+        if hasattr(os, "startfile"):
+            os.startfile(self.download_dir)  # Windows
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.download_dir))
+
+    # ----- Búsqueda --------------------------------------------------------
+
+    def start_search(self) -> None:
+        """Lanza la búsqueda o la lectura del enlace en un hilo separado."""
+        text = self.search_edit.text().strip()
+        if not text:
+            self.statusBar().showMessage("Escribe algo para buscar.")
+            return
+        if self.search_worker is not None and self.search_worker.isRunning():
+            return
+
+        is_link = is_youtube_link(text)
+        self.search_button.setEnabled(False)
+        self.results_table.setRowCount(0)
+        self.search_results = []
+        self.statusBar().showMessage("Buscando en YouTube...")
+
+        worker = SearchWorker(text, is_link, self.audio_only_check.isChecked(), self)
+        worker.succeeded.connect(self._on_search_succeeded)
+        worker.failed.connect(self._on_search_failed)
+        worker.finished.connect(lambda: self.search_button.setEnabled(True))
+        self.search_worker = worker
+        worker.start()
+
+    def _on_search_succeeded(self, results: list) -> None:
+        self.search_results = results
+        self.results_table.setRowCount(len(results))
+        for row, result in enumerate(results):
+            title = result["title"]
+            if result["priority"]:
+                title = f"[AUDIO / TOPIC] {title}"
+            self.results_table.setItem(row, 0, QTableWidgetItem(title))
+            self.results_table.setItem(row, 1, QTableWidgetItem(result["channel"]))
+            self.results_table.setItem(row, 2, QTableWidgetItem(format_duration(result["duration"])))
+
+            buttons = QWidget()
+            buttons_layout = QHBoxLayout(buttons)
+            buttons_layout.setContentsMargins(2, 2, 2, 2)
+            queue_button = QPushButton("Encolar")
+            priority_button = QPushButton("Bajar ya")
+            queue_button.clicked.connect(lambda _checked=False, index=row: self.enqueue_result(index, False))
+            priority_button.clicked.connect(lambda _checked=False, index=row: self.enqueue_result(index, True))
+            buttons_layout.addWidget(queue_button)
+            buttons_layout.addWidget(priority_button)
+            self.results_table.setCellWidget(row, 3, buttons)
+
+        if results:
+            self.statusBar().showMessage(f"{len(results)} resultado(s).")
+        else:
+            self.statusBar().showMessage("Sin resultados para esa búsqueda.")
+
+    def _on_search_failed(self, message: str) -> None:
+        self.statusBar().showMessage("La búsqueda falló.")
+        QMessageBox.warning(self, "Búsqueda", message)
+
+    # ----- Cola de descargas -----------------------------------------------
+
+    def enqueue_result(self, index: int, priority: bool) -> None:
+        """Añade a la cola el resultado de la tabla en la posición indicada."""
+        if index < 0 or index >= len(self.search_results):
+            return
+        result = self.search_results[index]
+        self.enqueue_track(result["title"], result["url"], priority)
+
+    def enqueue_track(self, title: str, url: str, priority: bool) -> None:
+        """Crea un elemento de cola y arranca el procesamiento si hay hueco."""
+        if not self.download_dir or not os.path.isdir(self.download_dir):
+            QMessageBox.warning(
+                self, "Sin carpeta", "Configura una carpeta de descarga antes de encolar pistas."
+            )
+            return
+
+        for existing in self.queue_items.values():
+            if existing.url == url and existing.status not in ("Lista",) and not existing.status.startswith("Error"):
+                self.statusBar().showMessage("Esa pista ya está en la cola.")
+                return
+
+        item = QueueItem(
+            item_id=str(next(self._id_counter)),
+            title=title,
+            url=url,
+            priority=priority,
+        )
+        self.queue_items[item.item_id] = item
+        self._add_queue_row(item)
+
+        if priority:
+            self.pending.appendleft(item.item_id)
+        else:
+            self.pending.append(item.item_id)
+        self._pump_queue()
+
+    def _add_queue_row(self, item: QueueItem) -> None:
+        row = self.queue_table.rowCount()
+        self.queue_table.insertRow(row)
+        name = clean_title(item.title)
+        if item.priority:
+            name = f"{name}  [prioritaria]"
+        self.queue_table.setItem(row, 0, QTableWidgetItem(name))
+        status_cell = QTableWidgetItem(item.status)
+        self.queue_table.setItem(row, 1, status_cell)
+        self.queue_status_cells[item.item_id] = status_cell
+
+    def _pump_queue(self) -> None:
+        """Inicia descargas mientras haya hueco (máximo MAX_PARALLEL_DOWNLOADS)."""
+        while len(self.active_downloads) < MAX_PARALLEL_DOWNLOADS and self.pending:
+            item_id = self.pending.popleft()
+            item = self.queue_items.get(item_id)
+            if item is None:
+                continue
+            base_name = safe_filename(item.title)
+            worker = DownloadWorker(
+                item_id, item.url, base_name, self.download_dir, self.ffmpeg_path, self
+            )
+            worker.status_changed.connect(self._on_download_status)
+            worker.succeeded.connect(self._on_download_succeeded)
+            worker.failed.connect(self._on_download_failed)
+            self.active_downloads[item_id] = worker
+            self._set_queue_status(item_id, "Descargando...")
+            worker.start()
+
+    def _set_queue_status(self, item_id: str, text: str) -> None:
+        item = self.queue_items.get(item_id)
+        if item is None:
+            return
+        item.status = text
+        cell = self.queue_status_cells.get(item_id)
+        if cell is not None:
+            cell.setText(text)
+
+    def _on_download_status(self, item_id: str, text: str) -> None:
+        self._set_queue_status(item_id, text)
+
+    def _on_download_succeeded(self, item_id: str, path: str, note: str) -> None:
+        self.active_downloads.pop(item_id, None)
+        if not note:
+            # Solo se consideran de la sesión las descargas hechas ahora mismo.
+            self.session_files.add(path)
+        item = self.queue_items.get(item_id)
+        if item is not None:
+            item.path = path
+        self._set_queue_status(item_id, "Analizando BPM...")
+        self._add_ready_track(path)
+        if note:
+            self.statusBar().showMessage(f"{os.path.basename(path)}: {note}.")
+        self._pump_queue()
+
+    def _on_download_failed(self, item_id: str, message: str) -> None:
+        self.active_downloads.pop(item_id, None)
+        self._set_queue_status(item_id, message if message == "Cancelada" else f"Error: {message}")
+        self.statusBar().showMessage(f"Descarga fallida: {message}")
+        self._pump_queue()
+
+    # ----- Listas para mezclar ---------------------------------------------
+
+    def _add_ready_track(self, path: str) -> None:
+        """Añade una pista a la lista de mezcla y lanza el análisis de BPM en segundo plano."""
+        if path in self.ready_widgets:
+            # Ya estaba en la lista (descarga repetida): solo se actualiza la cola.
+            for item in self.queue_items.values():
+                if item.path == path:
+                    self._set_queue_status(item.item_id, "Lista")
+            return
+
+        display_name = clean_title(os.path.splitext(os.path.basename(path))[0])
+        row_widget = QWidget()
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(6, 4, 6, 4)
+
+        name_label = QLabel(display_name)
+        name_label.setWordWrap(True)
+        bpm_label = QLabel("BPM...")
+        bpm_label.setStyleSheet("font-weight: bold; font-size: 14px; color: #1b7f3b;")
+        bpm_label.setMinimumWidth(80)
+        delete_button = QPushButton("Eliminar")
+        delete_button.clicked.connect(lambda _checked=False, p=path: self.delete_ready_track(p))
+
+        row_layout.addWidget(name_label, 1)
+        row_layout.addWidget(bpm_label)
+        row_layout.addWidget(delete_button)
+
+        list_item = QListWidgetItem()
+        list_item.setData(Qt.ItemDataRole.UserRole, path)
+        list_item.setSizeHint(row_widget.sizeHint().expandedTo(row_widget.minimumSizeHint()))
+        self.ready_list.addItem(list_item)
+        self.ready_list.setItemWidget(list_item, row_widget)
+        self.ready_widgets[path] = (list_item, bpm_label)
+
+        worker = BpmWorker(path, self)
+        worker.finished_analysis.connect(self._on_bpm_result)
+        worker.finished.connect(lambda w=worker: self.bpm_workers.discard(w))
+        self.bpm_workers.add(worker)
+        worker.start()
+
+    def _on_bpm_result(self, path: str, bpm) -> None:
+        entry = self.ready_widgets.get(path)
+        if entry is not None:
+            _list_item, bpm_label = entry
+            bpm_label.setText(f"{round(bpm)} BPM" if bpm else "BPM: --")
+        for item in self.queue_items.values():
+            if item.path == path:
+                self._set_queue_status(item.item_id, "Lista")
+
+    def delete_ready_track(self, path: str) -> None:
+        """Borra solo el archivo de esa fila y la quita de la lista."""
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "No se pudo eliminar", f"{os.path.basename(path)}\n{exc}")
+            return
+        self.session_files.discard(path)
+        entry = self.ready_widgets.pop(path, None)
+        if entry is not None:
+            list_item, _label = entry
+            self.ready_list.removeItemWidget(list_item)
+            self.ready_list.takeItem(self.ready_list.row(list_item))
+        self.statusBar().showMessage(f"Eliminada: {os.path.basename(path)}")
+
+    # ----- Gestión de sesión -----------------------------------------------
+
+    def _stop_all_work(self) -> None:
+        """Cancela descargas en curso, vacía la cola y espera a que los hilos terminen."""
+        self.pending.clear()
+        workers = list(self.active_downloads.values())
+        for worker in workers:
+            worker.request_cancel()
+        for worker in workers:
+            worker.wait(15000)
+        self.active_downloads.clear()
+        for worker in list(self.bpm_workers):
+            worker.wait(15000)
+        # Procesa señales pendientes para que no se registren descargas después de purgar.
+        QApplication.processEvents()
+
+    def _purge_session_files(self) -> tuple[int, list[str]]:
+        """Borra solo los MP3 registrados en la sesión actual."""
+        removed = 0
+        errors: list[str] = []
+        for path in sorted(self.session_files):
+            if not os.path.isfile(path):
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError as exc:
+                errors.append(f"{os.path.basename(path)}: {exc}")
+        self.session_files.clear()
+        return removed, errors
+
+    def finish_session(self) -> None:
+        """Detiene la cola, purga las pistas de esta sesión y limpia las listas. La app sigue abierta."""
+        answer = QMessageBox.question(
+            self,
+            "Finalizar sesión",
+            "Se detendrán las descargas en curso y se borrarán solo las pistas descargadas "
+            "en esta sesión. ¿Continuar?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        self._stop_all_work()
+        removed, errors = self._purge_session_files()
+
+        self.ready_list.clear()
+        self.ready_widgets.clear()
+        self.queue_items.clear()
+        self.queue_status_cells.clear()
+        self.queue_table.setRowCount(0)
+
+        message = f"Sesión limpiada: {removed} archivo(s) eliminado(s)."
+        if errors:
+            QMessageBox.warning(self, "Algunos archivos no se borraron", "\n".join(errors))
+        self.statusBar().showMessage(message)
+
+    def closeEvent(self, event) -> None:  # noqa: N802  (firma de Qt)
+        """Pregunta qué hacer con las pistas de la sesión antes de cerrar."""
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Cerrar aplicación")
+        dialog.setIcon(QMessageBox.Icon.Question)
+        dialog.setText(
+            f"Hay {len(self.session_files)} pista(s) descargada(s) en esta sesión.\n"
+            "¿Qué quieres hacer con ellas?"
+        )
+        purge_button = dialog.addButton("Purgar sesión y salir", QMessageBox.ButtonRole.DestructiveRole)
+        keep_button = dialog.addButton("Conservar pistas y salir", QMessageBox.ButtonRole.AcceptRole)
+        cancel_button = dialog.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel_button)
+        dialog.exec()
+
+        clicked = dialog.clickedButton()
+        if clicked is None or clicked is cancel_button:
+            event.ignore()
+            return
+
+        self._stop_all_work()
+        if clicked is purge_button:
+            _removed, errors = self._purge_session_files()
+            if errors:
+                QMessageBox.warning(self, "Algunos archivos no se borraron", "\n".join(errors))
+        event.accept()
+
+
+# ---------------------------------------------------------------------------
+# Punto de entrada
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    import sys
+
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
