@@ -24,6 +24,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import traceback
@@ -45,6 +46,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -71,6 +73,10 @@ LOG_PATH = os.path.join(APP_DIR, "error.log")
 
 # Carpeta que se crea junto al script para guardar las pistas por defecto.
 DEFAULT_TRACKS_DIR = os.path.join(APP_DIR, "pistas")
+
+# Subcarpetas dentro de la carpeta de descargas.
+CURRENT_SESSION_DIR_NAME = "Sesion_actual"
+SAVED_SESSIONS_DIR_NAME = "Sesiones_guardadas"
 
 # Máximo de descargas simultáneas en la cola.
 MAX_PARALLEL_DOWNLOADS = 2
@@ -243,6 +249,17 @@ def ensure_default_tracks_dir() -> str:
     """Crea la carpeta 'pistas' junto al script si no existe y la devuelve."""
     os.makedirs(DEFAULT_TRACKS_DIR, exist_ok=True)
     return DEFAULT_TRACKS_DIR
+
+
+def ensure_session_dir(root_dir: str) -> str:
+    """Crea 'Sesion_actual' y 'Sesiones_guardadas' dentro de la carpeta de descargas.
+
+    Devuelve la ruta de 'Sesion_actual', donde se guardan las descargas de esta sesión.
+    """
+    session_dir = os.path.join(root_dir, CURRENT_SESSION_DIR_NAME)
+    os.makedirs(session_dir, exist_ok=True)
+    os.makedirs(os.path.join(root_dir, SAVED_SESSIONS_DIR_NAME), exist_ok=True)
+    return session_dir
 
 
 def log_message(text: str) -> None:
@@ -703,8 +720,10 @@ class MainWindow(QMainWindow):
         self.search_worker: Optional[SearchWorker] = None
         self._id_counter = count(1)
 
+        self.session_dir: str = ensure_session_dir(self.download_dir)
         self._build_ui()
         self.path_edit.setText(self.download_dir)
+        self._load_current_session_files()
 
         if self.ffmpeg_path is None:
             self.statusBar().showMessage(
@@ -806,6 +825,9 @@ class MainWindow(QMainWindow):
 
         footer_row = QHBoxLayout()
         footer_row.addStretch(1)
+        save_button = QPushButton("Guardar sesión")
+        save_button.clicked.connect(self.save_session)
+        footer_row.addWidget(save_button)
         clean_button = QPushButton("Finalizar / Limpiar Sesión")
         clean_button.clicked.connect(self.finish_session)
         footer_row.addWidget(clean_button)
@@ -986,7 +1008,7 @@ class MainWindow(QMainWindow):
                 item_id,
                 item.url,
                 base_name,
-                self.download_dir,
+                self.session_dir,
                 self.ffmpeg_path,
                 self,
                 codec=self.selected_codec(),
@@ -1127,6 +1149,67 @@ class MainWindow(QMainWindow):
                 errors.append(f"{os.path.basename(path)}: {exc}")
         self.session_files.clear()
         return removed, errors
+
+    def _load_current_session_files(self) -> None:
+        """Carga las pistas que ya están en 'Sesion_actual' (por ejemplo, tras cerrar con 'Conservar')."""
+        for name in sorted(os.listdir(self.session_dir)):
+            if name.lower().endswith((".mp3", ".wav")):
+                path = os.path.join(self.session_dir, name)
+                self.session_files.add(path)
+                self._add_ready_track(path)
+
+    def _clear_session_view(self) -> None:
+        """Vacía el registro y las listas de la sesión. No borra ningún archivo."""
+        self.session_files.clear()
+        self.ready_list.clear()
+        self.ready_widgets.clear()
+        self.queue_items.clear()
+        self.queue_status_cells.clear()
+        self.queue_table.setRowCount(0)
+
+    def save_session(self) -> None:
+        """Mueve las pistas de 'Sesion_actual' a una subcarpeta nueva de 'Sesiones_guardadas'."""
+        if self.active_downloads or self.pending:
+            QMessageBox.information(
+                self, "Espera", "Espera a que terminen las descargas antes de guardar la sesión."
+            )
+            return
+        existing = sorted(path for path in self.session_files if os.path.isfile(path))
+        if not existing:
+            QMessageBox.information(self, "Sin pistas", "La sesión actual no tiene pistas para guardar.")
+            return
+
+        default_name = time.strftime("Sesion_%Y-%m-%d_%H%M")
+        name, accepted = QInputDialog.getText(
+            self, "Guardar sesión", "Nombre de la sesión:", text=default_name
+        )
+        if not accepted:
+            return
+
+        base_name = safe_filename(name.strip() or default_name)
+        saved_root = os.path.join(self.download_dir, SAVED_SESSIONS_DIR_NAME)
+        target_dir = os.path.join(saved_root, base_name)
+        counter = 2
+        while os.path.exists(target_dir):
+            target_dir = os.path.join(saved_root, f"{base_name}_{counter}")
+            counter += 1
+        os.makedirs(target_dir)
+
+        moved = 0
+        errors: list[str] = []
+        for path in existing:
+            try:
+                shutil.move(path, os.path.join(target_dir, os.path.basename(path)))
+                moved += 1
+            except OSError as exc:
+                errors.append(f"{os.path.basename(path)}: {exc}")
+
+        self._clear_session_view()
+        if errors:
+            QMessageBox.warning(self, "Algunas pistas no se movieron", "\n".join(errors))
+        self.statusBar().showMessage(
+            f"Sesión guardada en {os.path.basename(target_dir)}: {moved} pista(s)."
+        )
 
     def finish_session(self) -> None:
         """Detiene la cola, purga las pistas de esta sesión y limpia las listas. La app sigue abierta."""
