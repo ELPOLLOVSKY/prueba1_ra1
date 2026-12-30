@@ -1,9 +1,4 @@
 @echo off
-rem Abre VDJ YouTube Bridge sin ventana de consola.
-rem Usa el entorno virtual "venv" si existe; si no, el Python del sistema (lanzador pyw).
+rem Abre VDJ YouTube Bridge sin ventana de consola (usa Python 3.11).
 cd /d "%~dp0"
-if exist "venv\Scripts\pythonw.exe" (
-    start "" "venv\Scripts\pythonw.exe" "VDJ_YouTube_Bridge.pyw"
-) else (
-    start "" pyw "VDJ_YouTube_Bridge.pyw"
-)
+start "" pyw -3.11 "VDJ_YouTube_Bridge.pyw"
